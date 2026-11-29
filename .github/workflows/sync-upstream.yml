@@ -1,0 +1,63 @@
+name: Sync KernelSU Next upstream
+
+on:
+  schedule:
+    - cron: '0 0 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-kernelsu-next-upstream
+  cancel-in-progress: false
+
+env:
+  BASE_BRANCH: ${{ vars.SYNC_BASE_BRANCH || github.event.repository.default_branch }}
+  GH_TOKEN: ${{ secrets.SYNC_GITHUB_TOKEN || github.token }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ env.GH_TOKEN }}
+
+      - name: Merge upstream and create pull request
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/KernelSU-Next/KernelSU-Next.git refs/heads/legacy
+          upstream_sha="$(git rev-parse FETCH_HEAD)"
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            printf '%s\n' 'The base branch already contains the upstream commit.'
+            exit 0
+          fi
+          open_branches="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --state open --limit 1000 --json headRefName --jq '.[].headRefName')"
+          if grep -q '^chore/sync-kernelsu-next-upstream-' <<< "$open_branches"; then
+            printf '%s\n' 'A KernelSU Next sync pull request is already open.'
+            exit 0
+          fi
+          branch="chore/sync-kernelsu-next-upstream-$(date -u +%d.%m)"
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            printf '::error::Branch %s already exists; refusing to overwrite it.\n' "$branch"
+            exit 1
+          fi
+          git switch -c "$branch"
+          if ! git merge --no-ff --no-edit "$upstream_sha"; then
+            git status --short
+            git merge --abort || true
+            printf '%s\n' '::error::Upstream merge failed; resolve the conflict manually.'
+            exit 1
+          fi
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch" \
+            --title 'Sync KernelSU Next legacy upstream' \
+            --body "Merge KernelSU Next legacy at $upstream_sha into $BASE_BRANCH."
